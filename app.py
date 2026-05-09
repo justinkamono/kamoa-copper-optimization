@@ -9,6 +9,13 @@ from sqlalchemy.orm import scoped_session, sessionmaker
 from sklearn.ensemble import RandomForestRegressor
 from datetime import datetime
 from dotenv import load_dotenv
+import sys
+
+# Ajouter le répertoire src pour les imports
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
+# Chargement des variables d'environnement
+load_dotenv()
 
 # Chargement des variables d'environnement
 load_dotenv()
@@ -16,12 +23,16 @@ load_dotenv()
 app = Flask(__name__)
 
 # Configuration de la base de données
-DB_URL = "mysql+mysqlconnector://root:@localhost/stock_db"
+DB_URL = os.getenv('DATABASE_URL', os.getenv('DB_URL', 'mysql+mysqlconnector://root:@localhost/stock_db'))
 engine = create_engine(DB_URL, pool_recycle=3600)
 db_session = scoped_session(sessionmaker(bind=engine))
 
 # Configuration du logging (pour voir les erreurs dans la console)
 logging.basicConfig(level=logging.INFO)
+
+# Import et enregistrement des blueprints
+from routes.prediction import prediction_bp
+app.register_blueprint(prediction_bp)
 
 def calculate_eoq(annual_demand, unit_cost):
     """ Formule de Wilson optimisée """
@@ -96,13 +107,17 @@ def get_ai_prediction(article_id):
         # Quantité économique (EOQ) sur base annuelle
         eoq = calculate_eoq(predicted_demand * 12, unit_price)
 
+        confidence_score = float(model.score(X, y))
+        confidence_score = max(0.0, min(1.0, confidence_score))
+
         return {
             "article_id": article_id,
             "predicted_demand_next_month": round(predicted_demand, 2),
             "safety_stock": safety_stock,
             "reorder_point": reorder_point,
             "suggested_eoq": eoq,
-            "model_confidence": round(float(model.score(X, y)), 2)
+            "model_confidence": round(confidence_score, 2),
+            "confidence_score": round(confidence_score, 2)
         }, "Success"
 
     except Exception as e:
