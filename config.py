@@ -11,3 +11,4 @@ class Config:
 
 # For backward compatibility
 DATABASE_URI = Config.SQLALCHEMY_DATABASE_URI
+DATABASE_URI = "postgresql://postgres:justin@localhost:5432/stock_db"

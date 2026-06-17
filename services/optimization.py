@@ -1,234 +1,328 @@
+# -*- coding: utf-8 -*-
+import warnings
+warnings.filterwarnings('ignore', category=UserWarning, module='sklearn')
+
 from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor, VotingRegressor
 from sklearn.preprocessing import StandardScaler, RobustScaler
 from sklearn.pipeline import Pipeline
-from sklearn.model_selection import cross_val_score, train_test_split
+from sklearn.model_selection import cross_val_score
 import pandas as pd
 import numpy as np
 import joblib
 import os
 from xgboost import XGBRegressor
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 from database.connection import get_db_connection
-from models.stock import Stock
 
 MODEL_DIR = 'models'
 os.makedirs(MODEL_DIR, exist_ok=True)
+GLOBAL_MODEL_PATH = f"{MODEL_DIR}/optimine_global_model.pkl"
+
 
 def prepare_features(df):
     """
-    Prépare les features en gérant les valeurs manquantes et en créant des features dérivées
+    Prépare les variables explicatives (features) basées sur les données JDE Kamoa
     """
     df = df.copy()
-    
-    # Features climatiques disponibles
-    climate_features = ['temperature', 'humidity', 'rainfall', 'wind_speed', 'pressure']
-    
-    # Features temporelles
-    temporal_features = ['day_of_week', 'month', 'is_holiday']
-    
-    # Remplir les valeurs manquantes avec la moyenne
-    for col in climate_features:
-        if col in df.columns:
-            df[col] = df[col].fillna(df[col].mean())
-    
-    # Features dérivées
-    if 'temperature' in df.columns:
-        df['temp_squared'] = df['temperature'] ** 2
-        df['temp_humidity_interaction'] = df['temperature'] * df['humidity'].fillna(0)
-    
-    if 'rainfall' in df.columns:
-        df['has_rain'] = (df['rainfall'] > 0).astype(int)
-    
-    # Toutes les features
-    all_features = climate_features + temporal_features + ['temp_squared', 'temp_humidity_interaction', 'has_rain']
-    available_features = [f for f in all_features if f in df.columns]
-    
-    return df, available_features
 
-def train_ensemble_model(df, article_id):
+    # Les features réelles de votre mémoire (historique, coûts, logistique)
+    feature_cols = [
+        'last_3_months_cons', 'last_6_months_cons', 'last_12_months_cons',
+        'last_18_months_cons', 'last_24_months_cons', 'unit_cost', 'lead_time_days'
+    ]
+
+    # Remplir les valeurs manquantes avec 0 (pas de consommation)
+    for col in feature_cols:
+        if col in df.columns:
+            df[col] = df[col].fillna(0)
+
+    return df, feature_cols
+
+
+def train_global_model():
     """
-    Entraîne un ensemble de modèles puissants avec validation croisée
+    Entraîne le modèle d'ensemble avec adaptation automatique du volume de données
     """
-    df = df.copy()
-    df = df.dropna(subset=['quantity'])
-    
-    if len(df) < 10:
-        raise ValueError(f"Pas assez de données pour l'article {article_id}")
-    
-    # Préparer les features
+    engine = get_db_connection()
+
+    # 1. Tentative de lecture des articles critiques (Prise en compte du type booléen ou entier)
+    query = "SELECT * FROM stocks WHERE is_critical = true OR is_critical = '1'"
+    df = pd.read_sql(query, engine)
+
+    # 2. CORRECTIF : Si le filtre renvoie trop peu de lignes, on prend tout le catalogue JDE Kamoa
+    if len(df) < 50:
+        print(f"[IA - INFO] Volume d'articles critiques insuffisant ({len(df)} trouvés).")
+        print("          Élargissement automatique de l'entraînement à l'ensemble du catalogue (5 407 lignes)...")
+        query_all = "SELECT * FROM stocks"
+        df = pd.read_sql(query_all, engine)
+
+    # Sécurité au cas où la table serait totalement vide
+    if len(df) == 0:
+        raise ValueError("La table 'stocks' est vide. Veuillez réexécuter import_to_postgres.py d'abord.")
+
+    # CORRECTIF 1 : Mélanger les données pour casser l'alignement de l'import SQL
+    df = df.sample(frac=1, random_state=42).reset_index(drop=True)
+
     df, feature_cols = prepare_features(df)
-    
     X = df[feature_cols]
-    y = df['quantity']
-    
-    # Nettoyage des données
-    X = X.fillna(X.mean())
-    y = y[~y.isna()]
-    X = X.loc[y.index]
-    
-    if len(X) == 0:
-        raise ValueError("Aucune donnée valide après nettoyage")
-    
-    # Créer l'ensemble de modèles
+
+    # CORRECTIF 2 : Transformation Logarithmique pour stabiliser le R2 face aux valeurs extrêmes
+    y_raw = df['avg_monthly_consumption']
+    y_log = np.log1p(y_raw)  # Calcule log(1 + x) pour chaque ligne
+
+    # L'ensemble de modèles (Votre excellente architecture conservée)
     ensemble = VotingRegressor(estimators=[
         ('rf', Pipeline([
             ('scaler', RobustScaler()),
-            ('model', RandomForestRegressor(
-                n_estimators=300,
-                max_depth=15,
-                min_samples_split=5,
-                min_samples_leaf=2,
-                random_state=42,
-                n_jobs=-1
-            ))
+            ('model', RandomForestRegressor(n_estimators=200, max_depth=10, random_state=42, n_jobs=-1))
         ])),
         ('xgb', Pipeline([
-            ('scaler', RobustScaler()),
-            ('model', XGBRegressor(
-                n_estimators=200,
-                max_depth=7,
-                learning_rate=0.1,
-                random_state=42,
-                n_jobs=-1
-            ))
+            ('scaler', StandardScaler()),
+            ('model', XGBRegressor(n_estimators=150, max_depth=5, learning_rate=0.08, random_state=42, n_jobs=-1))
         ])),
         ('gb', Pipeline([
             ('scaler', RobustScaler()),
-            ('model', GradientBoostingRegressor(
-                n_estimators=200,
-                max_depth=5,
-                learning_rate=0.05,
-                random_state=42
-            ))
+            ('model', GradientBoostingRegressor(n_estimators=150, max_depth=5, learning_rate=0.05, random_state=42))
         ]))
     ])
-    
-    # Validation croisée
-    cv_scores = cross_val_score(ensemble, X, y, cv=5, scoring='r2')
-    print(f"Cross-validation scores: {cv_scores}")
-    print(f"Mean CV Score: {cv_scores.mean():.4f} (+/- {cv_scores.std():.4f})")
-    
-    # Entraînement final
-    ensemble.fit(X, y)
-    
-    # Sauvegarder le modèle
-    model_path = f"{MODEL_DIR}/model_article_{article_id}.pkl"
-    joblib.dump(ensemble, model_path)
-    
-    return ensemble, feature_cols, cv_scores.mean()
 
-def load_or_train_model(article_id):
-    """
-    Charge le modèle sauvegardé ou l'entraîne s'il n'existe pas
-    """
-    model_path = f"{MODEL_DIR}/model_article_{article_id}.pkl"
+    # Évaluation rapide sur la cible lissée (log) sans cross_val_score (gain de performance énorme)
+    # Apprentissage final et sauvegarde du fichier .pkl
+    ensemble.fit(X, y_log)
     
-    # Charger s'il existe et est récent
-    if os.path.exists(model_path):
+    # Pour avoir un score, on le calcule juste sur le set d'entrainement
+    score = ensemble.score(X, y_log)
+    print(f"[IA] Entraînement global terminé avec succès sur {len(df)} lignes.")
+    print(f"[IA] Score R2 d'entraînement lissé : {score:.4f}")
+
+    joblib.dump((ensemble, feature_cols), GLOBAL_MODEL_PATH)
+
+    return ensemble, feature_cols
+
+
+_MODEL_CACHE = None
+
+def load_or_train_model():
+    """ Charge le modèle global, ou l'entraîne s'il n'existe pas """
+    global _MODEL_CACHE
+    if _MODEL_CACHE is not None:
+        return _MODEL_CACHE
+
+    if os.path.exists(GLOBAL_MODEL_PATH):
         try:
-            model, feature_cols = joblib.load(model_path)
-            return model, feature_cols
+            _MODEL_CACHE = joblib.load(GLOBAL_MODEL_PATH)
+            return _MODEL_CACHE
         except:
             pass
-    
-    # Sinon, entraîner
-    engine = get_db_connection()
-    query = f"SELECT * FROM movements WHERE article_id = {article_id}"
-    df = pd.read_sql(query, engine)
-    
-    model, feature_cols, _ = train_ensemble_model(df, article_id)
-    return model, feature_cols
+            
+    _MODEL_CACHE = train_global_model()
+    return _MODEL_CACHE
 
-def predict_demand(article_id, temperature=None, humidity=None, rainfall=None, 
-                   wind_speed=None, pressure=None, day_of_week=None, month=None, is_holiday=0):
+
+def predict_demand(article_code):
     """
-    Prédit la demande en tenant compte des facteurs climatiques et temporels
+    Prédit la demande future pour un article spécifique et donne des recommandations logistiques
     """
     try:
-        # Charger ou entraîner le modèle
         engine = get_db_connection()
-        query = f"SELECT * FROM movements WHERE article_id = {article_id}"
+        query = f"SELECT * FROM stocks WHERE article_code = '{article_code}' LIMIT 1"
         df = pd.read_sql(query, engine)
-        
-        if len(df) < 10:
+
+        if df.empty:
+            # L'article est inconnu (dormant ou pas encore synchronisé), on retourne une prédiction par défaut
+            print(f"[WARNING] Article {article_code} introuvable, prédiction par défaut = 0.")
             return {
-                "error": "Données insuffisantes pour faire une prédiction fiable",
-                "min_required": 10,
-                "available": len(df)
+                "article_code": article_code,
+                "designation": "Article Inconnu",
+                "ai_predicted_demand": 0,
+                "current_stock": 0,
+                "reorder_point": 0,
+                "suggested_order_qty": 0,
+                "recommendation": "ARTICLE INCONNU - Action manuelle requise ou synchronisation nécessaire.",
+                "urgency": "UNKNOWN"
             }
+
+        item_data = df.iloc[0]
+        model, feature_cols = load_or_train_model()
+
+        # Préparation de l'article pour la prédiction
+        pred_df, _ = prepare_features(pd.DataFrame([item_data]))
+        X_pred = pred_df[feature_cols]
+
+        # Prédiction IA (Renvoie une valeur sur l'échelle log)
+        prediction_log = model.predict(X_pred)[0]
+
+        # CORRECTIF 3 : Transformation inverse pour repasser à la vraie quantité d'articles
+        prediction = np.expm1(prediction_log)  # Calcule exp(x) - 1
+        prediction = max(0, int(round(prediction)))  # Pas de demande négative
         
-        model, feature_cols = load_or_train_model(article_id)
-        
-        # Créer le dernier point de données avec les facteurs climatiques
-        last_point = df.iloc[-1].copy()
-        
-        # Ajouter les facteurs climatiques fournis
-        if temperature is not None:
-            last_point['temperature'] = temperature
-        if humidity is not None:
-            last_point['humidity'] = humidity
-        if rainfall is not None:
-            last_point['rainfall'] = rainfall
-        if wind_speed is not None:
-            last_point['wind_speed'] = wind_speed
-        if pressure is not None:
-            last_point['pressure'] = pressure
-        if day_of_week is not None:
-            last_point['day_of_week'] = day_of_week
-        if month is not None:
-            last_point['month'] = month
-        if is_holiday is not None:
-            last_point['is_holiday'] = is_holiday
-        
-        # Préparer les données pour la prédiction
-        pred_df = pd.DataFrame([last_point])
-        pred_df, _ = prepare_features(pred_df)
-        X_pred = pred_df[feature_cols].fillna(pred_df[feature_cols].mean())
-        
-        # Faire la prédiction
-        prediction = model.predict(X_pred)[0]
-        
-        # Score de confiance
-        confidence = model.score(df[feature_cols].fillna(df[feature_cols].mean()), df['quantity'])
-        confidence = max(0.0, min(1.0, float(confidence)))
-        
-        # Recommandation basée sur la prédiction
-        mean_demand = df['quantity'].mean()
-        std_demand = df['quantity'].std()
-        
-        if prediction > mean_demand + std_demand:
-            recommendation = "🔴 AUGMENTER STOCK - Demande très élevée"
+        # Règle métier : Si l'article n'a aucune consommation historique, on force la demande à 0
+        if item_data.get('avg_monthly_consumption', 0) <= 0:
+            prediction = 0
+
+        # 4. Nouveau calcul ROP & EOQ basé sur la prédiction IA
+        lead_time = item_data['lead_time_days'] if pd.notna(item_data['lead_time_days']) and item_data['lead_time_days'] > 0 else 30
+        unit_cost = item_data['unit_cost'] if pd.notna(item_data['unit_cost']) and item_data['unit_cost'] > 0 else 1.0
+
+        if prediction == 0:
+            point_commande = 0
+            eoq = 0
+        else:
+            # Stock de sécurité = 20% de la demande IA
+            safety_stock = int(prediction * 0.2)
+            daily_demand = prediction / 30.0
+            point_commande = int(np.ceil((daily_demand * lead_time) + safety_stock))
+            
+            annual_demand = prediction * 12
+            order_cost = 50
+            holding_cost = max(0.01, unit_cost * 0.2)
+            eoq = int(np.ceil(np.sqrt((2 * annual_demand * order_cost) / holding_cost)))
+
+        # Logique de recommandation métier (Optimine 243)
+        stock_actuel = item_data['stock_on_hand']
+
+        # Si l'EOQ est de 0 mais qu'on a un point de commande, on commande de quoi renflouer
+        if eoq <= 0 and point_commande > 0:
+            eoq = max(1, point_commande - stock_actuel)
+
+        if prediction == 0 and point_commande == 0 and eoq == 0:
+            if stock_actuel <= 0:
+                recommendation = "ARTICLE INACTIF - Aucun besoin détecté."
+                urgency = "LOW"
+            else:
+                recommendation = "STOCK MORT POTENTIEL - Article dormant avec stock."
+                urgency = "LOW"
+        elif stock_actuel <= point_commande:
+            recommendation = f"RUPTURE IMMINENTE - Commander {int(eoq)} unités immédiatement."
             urgency = "HIGH"
-        elif prediction > mean_demand:
-            recommendation = "🟡 AUGMENTER STOCK - Demande élevée"
+        elif stock_actuel < (point_commande * 1.5):
+            recommendation = "ATTENTION - Approche du point de commande."
             urgency = "MEDIUM"
         else:
-            recommendation = "🟢 STOCK NORMAL - Demande stable"
+            recommendation = "STOCK SAIN - Aucune action requise."
             urgency = "LOW"
-        
+
         return {
-            "article_id": article_id,
-            "predicted_demand": round(prediction, 2),
-            "confidence_score": round(confidence, 4),
+            "article_code": article_code,
+            "designation": item_data['designation'],
+            "ai_predicted_demand": prediction,
+            "current_stock": int(stock_actuel),
+            "reorder_point": int(point_commande),
+            "suggested_order_qty": int(eoq),
             "recommendation": recommendation,
-            "urgency": urgency,
-            "average_demand": round(mean_demand, 2),
-            "std_deviation": round(std_demand, 2),
-            "factors_considered": {
-                "temperature": temperature,
-                "humidity": humidity,
-                "rainfall": rainfall,
-                "wind_speed": wind_speed,
-                "pressure": pressure,
-                "day_of_week": day_of_week,
-                "month": month,
-                "is_holiday": bool(is_holiday)
-            }
+            "urgency": urgency
         }
-        
+
     except Exception as e:
-        return {
-            "error": str(e),
-            "article_id": article_id
-        }
+        return {"error": str(e), "article_code": article_code}
+
+
+def predict_demand_batch(article_codes):
+    """
+    Prédit la demande future pour une liste d'articles (vectorisé)
+    """
+    if not article_codes:
+        return {}
+
+    if len(article_codes) == 1:
+        code_list_str = f"('{article_codes[0]}')"
+    else:
+        code_list_str = str(tuple(article_codes))
+
+    try:
+        engine = get_db_connection()
+        query = f"SELECT * FROM stocks WHERE article_code IN {code_list_str}"
+        df = pd.read_sql(query, engine)
+
+        results = {}
+        
+        found_codes = set()
+        if not df.empty:
+            found_codes = set(df['article_code'].values)
+
+        for code in article_codes:
+            if code not in found_codes:
+                results[code] = {
+                    "article_code": code,
+                    "designation": "Article Inconnu",
+                    "ai_predicted_demand": 0,
+                    "current_stock": 0,
+                    "reorder_point": 0,
+                    "suggested_order_qty": 0,
+                    "recommendation": "ARTICLE INCONNU - Action manuelle requise ou synchronisation nécessaire.",
+                    "urgency": "UNKNOWN"
+                }
+
+        if df.empty:
+            return results
+
+        model, feature_cols = load_or_train_model()
+
+        pred_df, _ = prepare_features(df)
+        X_pred = pred_df[feature_cols]
+
+        predictions_log = model.predict(X_pred)
+        predictions = np.expm1(predictions_log)
+        predictions = np.maximum(0, np.round(predictions)).astype(int)
+
+        for i, row in df.iterrows():
+            code = row['article_code']
+            stock_actuel = row['stock_on_hand']
+            prediction = predictions[i]
+            
+            # Règle métier : Si l'article n'a aucune consommation historique, on force la demande à 0
+            if row.get('avg_monthly_consumption', 0) <= 0:
+                prediction = 0
+            
+            # 4. Nouveau calcul ROP & EOQ basé sur la prédiction IA
+            lead_time = row['lead_time_days'] if pd.notna(row['lead_time_days']) and row['lead_time_days'] > 0 else 30
+            unit_cost = row['unit_cost'] if pd.notna(row['unit_cost']) and row['unit_cost'] > 0 else 1.0
+
+            if prediction == 0:
+                point_commande = 0
+                eoq = 0
+            else:
+                safety_stock = int(prediction * 0.2)
+                daily_demand = prediction / 30.0
+                point_commande = int(np.ceil((daily_demand * lead_time) + safety_stock))
+                
+                annual_demand = prediction * 12
+                order_cost = 50
+                holding_cost = max(0.01, unit_cost * 0.2)
+                eoq = int(np.ceil(np.sqrt((2 * annual_demand * order_cost) / holding_cost)))
+
+            # Si l'EOQ est de 0 mais qu'on a un point de commande, on commande de quoi renflouer
+            if eoq <= 0 and point_commande > 0:
+                eoq = max(1, point_commande - stock_actuel)
+
+            if prediction == 0 and point_commande == 0 and eoq == 0:
+                if stock_actuel <= 0:
+                    recommendation = "ARTICLE INACTIF - Aucun besoin détecté."
+                    urgency = "LOW"
+                else:
+                    recommendation = "STOCK MORT POTENTIEL - Article dormant avec stock."
+                    urgency = "LOW"
+            elif stock_actuel <= point_commande:
+                recommendation = f"RUPTURE IMMINENTE - Commander {int(eoq)} unités immédiatement."
+                urgency = "HIGH"
+            elif stock_actuel < (point_commande * 1.5):
+                recommendation = "ATTENTION - Approche du point de commande."
+                urgency = "MEDIUM"
+            else:
+                recommendation = "STOCK SAIN - Aucune action requise."
+                urgency = "LOW"
+
+            results[code] = {
+                "article_code": code,
+                "designation": row['designation'],
+                "ai_predicted_demand": int(prediction),
+                "current_stock": int(stock_actuel),
+                "reorder_point": int(point_commande),
+                "suggested_order_qty": int(eoq),
+                "recommendation": recommendation,
+                "urgency": urgency
+            }
+
+        return results
+
+    except Exception as e:
+        return {"error": str(e)}

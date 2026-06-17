@@ -27,6 +27,9 @@ DB_URL = os.getenv('DATABASE_URL', os.getenv('DB_URL', 'mysql+mysqlconnector://r
 engine = create_engine(DB_URL, pool_recycle=3600)
 db_session = scoped_session(sessionmaker(bind=engine))
 
+# Rendre db_session accessible via l'objet app
+app.db_session = db_session
+
 # Configuration du logging (pour voir les erreurs dans la console)
 logging.basicConfig(level=logging.INFO)
 
@@ -105,7 +108,7 @@ def get_ai_prediction(article_id):
         reorder_point = int((daily_demand * lead_time) + safety_stock)
         
         # Quantité économique (EOQ) sur base annuelle
-        eoq = calculate_eoq(predicted_demand * 12, unit_price)
+        eoq = calculate_eoq(predicted_demand * 12, unit_cost)
 
         confidence_score = float(model.score(X, y))
         confidence_score = max(0.0, min(1.0, confidence_score))

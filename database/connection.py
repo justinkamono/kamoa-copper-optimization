@@ -4,6 +4,8 @@ from config import DATABASE_URI
 
 _engine = None
 _Session = None
+# Exemple type dans src/database/connection.py
+DATABASE_URL = "postgresql://postgres:justin@localhost:5432/stock_db"
 
 def get_db_connection():
     global _engine, _Session
